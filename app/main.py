@@ -1,20 +1,20 @@
 import logging
-from typing import Optional
-from fastapi import FastAPI, WebSocket, Depends, Query, status
+
+from fastapi import Depends, FastAPI, Query, WebSocket, status
 from fastapi.middleware.cors import CORSMiddleware
 from jose import jwt
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
-from app.core.database import init_db, engine, Base
 from app.api import deps
-from app.models.all_models import User
-from app.services.websocket_manager import ws_manager
+from app.api.endpoints.agents import router as agent_router
 
 # Import routers
 from app.api.endpoints.auth import router as auth_router
 from app.api.endpoints.documents import router as doc_router
-from app.api.endpoints.agents import router as agent_router
+from app.core.config import settings
+from app.core.database import Base, engine, init_db
+from app.models.all_models import User
+from app.services.websocket_manager import ws_manager
 
 # Setup Logging
 logging.basicConfig(level=logging.INFO)
@@ -29,8 +29,7 @@ except Exception as e:
     logger.critical(f"Failed database startup initialization: {e}", exc_info=True)
 
 app = FastAPI(
-    title=settings.PROJECT_NAME,
-    openapi_url=f"{settings.API_V1_STR}/openapi.json"
+    title=settings.PROJECT_NAME, openapi_url=f"{settings.API_V1_STR}/openapi.json"
 )
 
 # CORS Policy
@@ -50,23 +49,32 @@ app.add_middleware(
 )
 
 # Include HTTP API routes
-app.include_router(auth_router, prefix=f"{settings.API_V1_STR}/auth", tags=["Authentication"])
-app.include_router(doc_router, prefix=f"{settings.API_V1_STR}/documents", tags=["Documents"])
-app.include_router(agent_router, prefix=f"{settings.API_V1_STR}/agents", tags=["AI Agents"])
+app.include_router(
+    auth_router, prefix=f"{settings.API_V1_STR}/auth", tags=["Authentication"]
+)
+app.include_router(
+    doc_router, prefix=f"{settings.API_V1_STR}/documents", tags=["Documents"]
+)
+app.include_router(
+    agent_router, prefix=f"{settings.API_V1_STR}/agents", tags=["AI Agents"]
+)
+
 
 # WebSocket Live Updates Endpoint
 @app.websocket("/api/v1/ws")
 async def websocket_endpoint(
     websocket: WebSocket,
-    token: Optional[str] = Query(None),
-    db: Session = Depends(deps.get_db)
+    token: str | None = Query(None),
+    db: Session = Depends(deps.get_db),
 ):
     """Establishes real-time communication channel. Requires client to pass query param: ?token=<JWT>"""
     if not token:
-        logger.warning("Rejected WebSocket connection: No JWT token query parameter provided.")
+        logger.warning(
+            "Rejected WebSocket connection: No JWT token query parameter provided."
+        )
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
-        
+
     try:
         payload = jwt.decode(
             token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM]
@@ -80,17 +88,19 @@ async def websocket_endpoint(
         logger.warning(f"Rejected WebSocket connection: Invalid JWT token. Error: {e}")
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
-        
+
     user = db.query(User).filter(User.id == user_id, User.is_active == True).first()
     if not user:
-        logger.warning(f"Rejected WebSocket connection: User ID {user_id} not active or not found.")
+        logger.warning(
+            f"Rejected WebSocket connection: User ID {user_id} not active or not found."
+        )
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
-        
+
     # Register socket connection
     await ws_manager.connect(websocket, user.id)
     logger.info(f"WebSocket client connected: User ID {user.id}")
-    
+
     try:
         while True:
             # Keep socket open and process any client-side messages
@@ -105,6 +115,10 @@ async def websocket_endpoint(
         ws_manager.disconnect(websocket, user.id)
         logger.info(f"WebSocket client disconnected: User ID {user.id}")
 
+
 @app.get("/")
 def root_endpoint():
-    return {"message": "Welcome to the AI-Powered Knowledge Management System API", "docs": "/docs"}
+    return {
+        "message": "Welcome to the AI-Powered Knowledge Management System API",
+        "docs": "/docs",
+    }

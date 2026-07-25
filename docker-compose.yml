@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   db:
     image: pgvector/pgvector:pg16
@@ -13,7 +11,7 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d kms"]
+      test: [ "CMD-SHELL", "pg_isready -U postgres -d kms" ]
       interval: 5s
       timeout: 5s
       retries: 5

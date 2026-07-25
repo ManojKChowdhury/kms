@@ -1,11 +1,12 @@
 import json
-from typing import Dict, List
+
 from fastapi import WebSocket
+
 
 class ConnectionManager:
     def __init__(self):
         # Maps user_id (int) -> list of active WebSockets
-        self.active_connections: Dict[int, List[WebSocket]] = {}
+        self.active_connections: dict[int, list[WebSocket]] = {}
 
     async def connect(self, websocket: WebSocket, user_id: int):
         await websocket.accept()
@@ -29,7 +30,7 @@ class ConnectionManager:
                     await websocket.send_text(json.dumps(message))
                 except Exception:
                     dead_sockets.append(websocket)
-            
+
             # Clean up disconnected sockets
             for socket in dead_sockets:
                 self.disconnect(socket, user_id)
@@ -43,8 +44,9 @@ class ConnectionManager:
                     await websocket.send_text(json.dumps(message))
                 except Exception:
                     dead_sockets.append(websocket)
-            
+
             for socket in dead_sockets:
                 self.disconnect(socket, user_id)
+
 
 ws_manager = ConnectionManager()
