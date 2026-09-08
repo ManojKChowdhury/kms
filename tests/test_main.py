@@ -7,6 +7,7 @@ from app.api.deps import get_db
 from app.core.config import settings
 from app.core.database import Base
 from app.main import app
+from app.models.all_models import ProcessingJob
 
 # Setup isolated test database engine pointing to our running postgres container
 SQLALCHEMY_DATABASE_URL = settings.DATABASE_URL.replace("/kms", "/kms_test")
@@ -117,3 +118,29 @@ def test_agent_api_key_auth(client):
     doc_res = client.get("/api/v1/documents/", headers=agent_headers)
     assert doc_res.status_code == 200
     assert isinstance(doc_res.json(), list)
+
+    upload_res = client.post(
+        "/api/v1/documents/upload",
+        files={"file": ("notes.txt", b"Grounded test content", "text/plain")},
+        headers=agent_headers,
+    )
+    assert upload_res.status_code == 403
+
+
+def test_upload_enqueues_durable_job(client, db_session):
+    email = "uploader@kms.com"
+    password = "uploader-password"
+    client.post("/api/v1/auth/register", json={"email": email, "password": password})
+    login = client.post(
+        "/api/v1/auth/login", data={"username": email, "password": password}
+    )
+    headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+    response = client.post(
+        "/api/v1/documents/upload",
+        files={"file": ("notes.txt", b"A durable knowledge document.", "text/plain")},
+        headers=headers,
+    )
+    assert response.status_code == 201
+    assert response.json()["status"] == "pending"
+    assert db_session.query(ProcessingJob).count() == 1

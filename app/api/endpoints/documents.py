@@ -1,9 +1,9 @@
-import asyncio
 import logging
+from io import BytesIO
+from pathlib import Path
 
 from fastapi import (
     APIRouter,
-    BackgroundTasks,
     Depends,
     File,
     HTTPException,
@@ -14,8 +14,8 @@ from pypdf import PdfReader
 from sqlalchemy.orm import Session
 
 from app.api import deps
-from app.core.database import SessionLocal
-from app.models.all_models import Document, User
+from app.core.config import settings
+from app.models.all_models import Document, ProcessingJob, User
 from app.schemas.all_schemas import (
     AnswerOutput,
     DocumentDetailOut,
@@ -24,69 +24,26 @@ from app.schemas.all_schemas import (
     QuestionInput,
 )
 from app.services.ai_service import ai_service
-from app.services.websocket_manager import ws_manager
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
-def run_background_indexing(doc_id: int, user_id: int):
-    """Background task to run LangChain text splitting, embedding, summarization, and tag generation."""
-    # Create isolated DB session for background thread
-    db = SessionLocal()
-    try:
-        # 1. Update websocket clients that processing has started
-        asyncio.run(
-            ws_manager.send_to_user(
-                {
-                    "event": "doc_status",
-                    "doc_id": doc_id,
-                    "status": "processing",
-                    "message": "AI generation and indexing started...",
-                },
-                user_id,
-            )
-        )
-
-        # 2. Run heavy AI operations (LLM summarization, embeddings)
-        ai_service.process_and_index_document(db, doc_id)
-
-        # 3. Retrieve final status
-        doc = db.query(Document).filter(Document.id == doc_id).first()
-        status_val = doc.status if doc else "failed"
-
-        # 4. Notify websocket clients of final completion state
-        asyncio.run(
-            ws_manager.send_to_user(
-                {
-                    "event": "doc_status",
-                    "doc_id": doc_id,
-                    "status": status_val,
-                    "message": "AI indexing completed!"
-                    if status_val == "completed"
-                    else "AI indexing failed.",
-                },
-                user_id,
-            )
-        )
-
-    except Exception as e:
-        logger.error(
-            f"Background task exception for document {doc_id}: {e}", exc_info=True
-        )
-    finally:
-        db.close()
+def enqueue_processing(db: Session, document: Document) -> None:
+    db.add(ProcessingJob(document_id=document.id, user_id=document.owner_id))
+    document.status = "pending"
+    db.commit()
 
 
 @router.post("/upload", response_model=DocumentOut, status_code=status.HTTP_201_CREATED)
 async def upload_document(
-    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     db: Session = Depends(deps.get_db),
-    current_user: User = Depends(deps.get_current_user),
+    identity: deps.SecurityContext = Depends(deps.require_scope("documents:write")),
 ):
     """Uploads plain-text, markdown, or PDF files and registers an AI processing background task."""
-    filename = file.filename
+    current_user = identity.user
+    filename = Path(file.filename or "upload").name
     file_ext = filename.split(".")[-1].lower()
 
     if file_ext not in ["txt", "md", "pdf"]:
@@ -96,17 +53,45 @@ async def upload_document(
         )
 
     # Read and parse contents
+    if (
+        db.query(Document).filter(Document.owner_id == current_user.id).count()
+        >= settings.MAX_DOCUMENTS_PER_USER
+    ):
+        raise HTTPException(status_code=429, detail="Document quota reached")
+
     text_content = ""
     try:
+        file_bytes = await file.read(settings.MAX_UPLOAD_BYTES + 1)
+        if len(file_bytes) > settings.MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="File exceeds the upload limit")
         if file_ext == "pdf":
-            pdf_reader = PdfReader(file.file)
+            pdf_reader = PdfReader(BytesIO(file_bytes))
+            pages = []
             for page in pdf_reader.pages:
                 page_text = page.extract_text()
                 if page_text:
-                    text_content += page_text + "\n"
+                    pages.append(page_text)
+                else:
+                    pages.append("")
+            if not any(page.strip() for page in pages):
+                try:
+                    import pytesseract
+                    from pdf2image import convert_from_bytes
+
+                    pages = [
+                        pytesseract.image_to_string(image)
+                        for image in convert_from_bytes(file_bytes)
+                    ]
+                except (ImportError, RuntimeError) as exc:
+                    raise HTTPException(
+                        status_code=422,
+                        detail="Scanned PDF detected. Install Tesseract, Poppler, pdf2image and pytesseract to enable OCR.",
+                    ) from exc
+            text_content = "\f".join(pages)
         else:
-            file_bytes = await file.read()
             text_content = file_bytes.decode("utf-8")
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"File reading error: {e}")
         raise HTTPException(
@@ -132,20 +117,46 @@ async def upload_document(
     db.commit()
     db.refresh(db_doc)
 
-    # Enqueue AI summarization and embedding calculations
-    background_tasks.add_task(run_background_indexing, db_doc.id, current_user.id)
+    enqueue_processing(db, db_doc)
 
     return DocumentOut.model_validate(db_doc)
+
+
+@router.post("/{doc_id}/reprocess", response_model=DocumentOut)
+def reprocess_document(
+    doc_id: int,
+    db: Session = Depends(deps.get_db),
+    current_user: User = Depends(deps.get_current_user),
+):
+    doc = (
+        db.query(Document)
+        .filter(Document.id == doc_id, Document.owner_id == current_user.id)
+        .first()
+    )
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
+    active_job = (
+        db.query(ProcessingJob)
+        .filter(
+            ProcessingJob.document_id == doc.id,
+            ProcessingJob.status.in_(["queued", "processing"]),
+        )
+        .first()
+    )
+    if not active_job:
+        enqueue_processing(db, doc)
+    db.refresh(doc)
+    return DocumentOut.model_validate(doc)
 
 
 @router.get("/", response_model=list[DocumentOut])
 def list_documents(
     search: str | None = None,
     db: Session = Depends(deps.get_db),
-    current_user: User = Depends(deps.get_current_user),
+    identity: deps.SecurityContext = Depends(deps.require_scope("documents:read")),
 ):
     """Lists and filters stored documents (SQL title / tag filter)."""
-    query = db.query(Document).filter(Document.owner_id == current_user.id)
+    query = db.query(Document).filter(Document.owner_id == identity.user.id)
 
     if search:
         search_term = f"%{search}%"
@@ -161,12 +172,12 @@ def list_documents(
 def get_document(
     doc_id: int,
     db: Session = Depends(deps.get_db),
-    current_user: User = Depends(deps.get_current_user),
+    identity: deps.SecurityContext = Depends(deps.require_scope("documents:read")),
 ):
     """Returns full text content and metadata of a single document."""
     doc = (
         db.query(Document)
-        .filter(Document.id == doc_id, Document.owner_id == current_user.id)
+        .filter(Document.id == doc_id, Document.owner_id == identity.user.id)
         .first()
     )
     if not doc:
@@ -180,12 +191,12 @@ def get_document(
 def delete_document(
     doc_id: int,
     db: Session = Depends(deps.get_db),
-    current_user: User = Depends(deps.get_current_user),
+    identity: deps.SecurityContext = Depends(deps.require_scope("documents:write")),
 ):
     """Deletes a document and cascades deletion to vector database chunks."""
     doc = (
         db.query(Document)
-        .filter(Document.id == doc_id, Document.owner_id == current_user.id)
+        .filter(Document.id == doc_id, Document.owner_id == identity.user.id)
         .first()
     )
     if not doc:
@@ -202,12 +213,12 @@ def update_document_tags(
     doc_id: int,
     tags_in: DocumentUpdateTags,
     db: Session = Depends(deps.get_db),
-    current_user: User = Depends(deps.get_current_user),
+    identity: deps.SecurityContext = Depends(deps.require_scope("documents:write")),
 ):
     """Updates the custom tags associated with a document."""
     doc = (
         db.query(Document)
-        .filter(Document.id == doc_id, Document.owner_id == current_user.id)
+        .filter(Document.id == doc_id, Document.owner_id == identity.user.id)
         .first()
     )
     if not doc:
@@ -227,7 +238,7 @@ def update_document_tags(
 def query_knowledge_base(
     query: QuestionInput,
     db: Session = Depends(deps.get_db),
-    current_identity: deps.SecurityContext = Depends(deps.get_current_identity),
+    current_identity: deps.SecurityContext = Depends(deps.enforce_chat_rate_limit),
 ):
     """RAG Chat query across all indexed documents owned by the active user/agent context."""
     user_id = current_identity.user.id
@@ -240,7 +251,7 @@ def query_single_document(
     doc_id: int,
     query: QuestionInput,
     db: Session = Depends(deps.get_db),
-    current_identity: deps.SecurityContext = Depends(deps.get_current_identity),
+    current_identity: deps.SecurityContext = Depends(deps.enforce_chat_rate_limit),
 ):
     """RAG Chat query scoped to a single document index."""
     user_id = current_identity.user.id

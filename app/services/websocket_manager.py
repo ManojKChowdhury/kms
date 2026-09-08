@@ -1,6 +1,9 @@
 import json
+import logging
 
 from fastapi import WebSocket
+
+logger = logging.getLogger(__name__)
 
 
 class ConnectionManager:
@@ -28,7 +31,8 @@ class ConnectionManager:
             for websocket in self.active_connections[user_id]:
                 try:
                     await websocket.send_text(json.dumps(message))
-                except Exception:
+                except (RuntimeError, ConnectionError) as exc:
+                    logger.debug("Dropping dead socket for user %s: %s", user_id, exc)
                     dead_sockets.append(websocket)
 
             # Clean up disconnected sockets
@@ -42,7 +46,8 @@ class ConnectionManager:
             for websocket in sockets:
                 try:
                     await websocket.send_text(json.dumps(message))
-                except Exception:
+                except (RuntimeError, ConnectionError) as exc:
+                    logger.debug("Dropping dead socket for user %s: %s", user_id, exc)
                     dead_sockets.append(websocket)
 
             for socket in dead_sockets:

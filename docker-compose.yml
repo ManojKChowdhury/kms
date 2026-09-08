@@ -10,11 +10,35 @@ services:
       POSTGRES_PASSWORD: password
     volumes:
       - pgdata:/var/lib/postgresql/data
+      - ./docker/init-test-db.sql:/docker-entrypoint-initdb.d/01-test-db.sql:ro
     healthcheck:
       test: [ "CMD-SHELL", "pg_isready -U postgres -d kms" ]
       interval: 5s
       timeout: 5s
       retries: 5
+
+  api:
+    build: .
+    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+    environment:
+      DATABASE_URL: postgresql://postgres:password@db:5432/kms
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY}
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  worker:
+    build: .
+    command: python -m app.worker
+    environment:
+      DATABASE_URL: postgresql://postgres:password@db:5432/kms
+      SECRET_KEY: ${SECRET_KEY:?Set SECRET_KEY}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+    depends_on:
+      db:
+        condition: service_healthy
 
 volumes:
   pgdata:

@@ -92,6 +92,8 @@ class DocumentChunk(Base):
     content = Column(Text, nullable=False)
     embedding = Column(Vector(settings.EMBEDDING_DIMENSION), nullable=False)
     chunk_index = Column(Integer, nullable=False)
+    page_number = Column(Integer, nullable=True)
+    section_title = Column(String, nullable=True)
 
     document = relationship("Document", back_populates="chunks")
 
@@ -106,6 +108,28 @@ class AgentKey(Base):
         Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
     is_active = Column(Boolean, default=True)
+    scopes = Column(String, nullable=False, default="documents:read,chat")
     created_at = Column(DateTime, server_default=func.now())
 
     owner = relationship("User", back_populates="agent_keys")
+
+
+class ProcessingJob(Base):
+    __tablename__ = "processing_jobs"
+
+    id = Column(Integer, primary_key=True)
+    document_id = Column(
+        Integer,
+        ForeignKey("documents.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    user_id = Column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    status = Column(String, nullable=False, default="queued", index=True)
+    attempts = Column(Integer, nullable=False, default=0)
+    error = Column(Text, nullable=True)
+    available_at = Column(DateTime, server_default=func.now(), nullable=False)
+    created_at = Column(DateTime, server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())

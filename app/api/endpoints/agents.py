@@ -1,4 +1,3 @@
-
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
@@ -22,7 +21,15 @@ def create_agent_key(
     raw_key = security.generate_api_key()
     hashed_key = security.hash_api_key(raw_key)
 
-    db_key = AgentKey(name=key_in.name, key_hash=hashed_key, owner_id=current_user.id)
+    allowed = {"documents:read", "documents:write", "chat"}
+    if not set(key_in.scopes).issubset(allowed):
+        raise HTTPException(status_code=400, detail="Invalid API key scope")
+    db_key = AgentKey(
+        name=key_in.name,
+        key_hash=hashed_key,
+        owner_id=current_user.id,
+        scopes=",".join(sorted(set(key_in.scopes))),
+    )
     db.add(db_key)
     db.commit()
     db.refresh(db_key)
@@ -33,6 +40,7 @@ def create_agent_key(
         name=db_key.name,
         is_active=db_key.is_active,
         created_at=db_key.created_at,
+        scopes=sorted(set(key_in.scopes)),
         api_key=raw_key,
     )
 

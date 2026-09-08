@@ -1,4 +1,7 @@
+import time
+from collections import defaultdict, deque
 from collections.abc import Generator
+from threading import Lock
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import APIKeyHeader, OAuth2PasswordBearer
@@ -16,6 +19,8 @@ oauth2_scheme = OAuth2PasswordBearer(
 )
 
 api_key_scheme = APIKeyHeader(name=settings.API_KEY_HEADER_NAME, auto_error=False)
+_chat_requests: dict[int, deque[float]] = defaultdict(deque)
+_rate_lock = Lock()
 
 
 def get_db() -> Generator[Session]:
@@ -30,11 +35,16 @@ class SecurityContext:
     """Security context holding the resolved identity (User or Agent)."""
 
     def __init__(
-        self, user: User, is_agent: bool = False, agent_key_id: int | None = None
+        self,
+        user: User,
+        is_agent: bool = False,
+        agent_key_id: int | None = None,
+        scopes: set[str] | None = None,
     ):
         self.user = user  # The user requesting, or the owner of the API key
         self.is_agent = is_agent
         self.agent_key_id = agent_key_id
+        self.scopes = scopes or set()
 
 
 def get_current_identity(
@@ -48,7 +58,7 @@ def get_current_identity(
         hashed = hash_api_key(api_key)
         db_key = (
             db.query(AgentKey)
-            .filter(AgentKey.key_hash == hashed, AgentKey.is_active == True)
+            .filter(AgentKey.key_hash == hashed, AgentKey.is_active.is_(True))
             .first()
         )
         if not db_key:
@@ -59,7 +69,7 @@ def get_current_identity(
         # Fetch the owner of this API Key
         owner = (
             db.query(User)
-            .filter(User.id == db_key.owner_id, User.is_active == True)
+            .filter(User.id == db_key.owner_id, User.is_active.is_(True))
             .first()
         )
         if not owner:
@@ -67,7 +77,12 @@ def get_current_identity(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="User account associated with this API Key is inactive or deleted",
             )
-        return SecurityContext(user=owner, is_agent=True, agent_key_id=db_key.id)
+        return SecurityContext(
+            user=owner,
+            is_agent=True,
+            agent_key_id=db_key.id,
+            scopes=set(db_key.scopes.split(",")),
+        )
 
     # 2. Try resolving JWT Token (typical for frontend browser session)
     if token:
@@ -89,7 +104,7 @@ def get_current_identity(
 
         user = (
             db.query(User)
-            .filter(User.id == int(user_id), User.is_active == True)
+            .filter(User.id == int(user_id), User.is_active.is_(True))
             .first()
         )
         if not user:
@@ -107,5 +122,34 @@ def get_current_identity(
 
 
 def get_current_user(context: SecurityContext = Depends(get_current_identity)) -> User:
-    """Dependency that specifically guarantees a User object (whether agent or normal user)."""
+    """Guarantees an interactive browser user; API keys cannot manage the account."""
+    if context.is_agent:
+        raise HTTPException(
+            status_code=403, detail="API keys cannot access user management"
+        )
     return context.user
+
+
+def require_scope(scope: str):
+    def dependency(
+        context: SecurityContext = Depends(get_current_identity),
+    ) -> SecurityContext:
+        if context.is_agent and scope not in context.scopes:
+            raise HTTPException(status_code=403, detail=f"API key lacks scope: {scope}")
+        return context
+
+    return dependency
+
+
+def enforce_chat_rate_limit(
+    context: SecurityContext = Depends(require_scope("chat")),
+) -> SecurityContext:
+    now = time.monotonic()
+    with _rate_lock:
+        requests = _chat_requests[context.user.id]
+        while requests and requests[0] <= now - 60:
+            requests.popleft()
+        if len(requests) >= settings.MAX_CHAT_REQUESTS_PER_MINUTE:
+            raise HTTPException(status_code=429, detail="Chat rate limit exceeded")
+        requests.append(now)
+    return context

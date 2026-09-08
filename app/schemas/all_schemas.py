@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 # --- Token & Security Schemas ---
 
@@ -31,12 +31,10 @@ class UserPreferenceUpdate(BaseModel):
 
 
 class UserPreferenceOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
     theme: str
     default_provider: str
     summary_length: str
-
-    class Config:
-        from_attributes = True
 
 
 class UserBase(BaseModel):
@@ -44,22 +42,21 @@ class UserBase(BaseModel):
 
 
 class UserCreate(UserBase):
-    password: str
+    password: str = Field(..., min_length=8, max_length=128)
 
 
 class UserOut(UserBase):
+    model_config = ConfigDict(from_attributes=True)
     id: int
     is_active: bool
     preferences: UserPreferenceOut | None = None
-
-    class Config:
-        from_attributes = True
 
 
 # --- Document Schemas ---
 
 
 class DocumentOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
     id: int
     title: str
     summary: str | None = None
@@ -69,9 +66,6 @@ class DocumentOut(BaseModel):
     owner_id: int
     created_at: datetime
     updated_at: datetime
-
-    class Config:
-        from_attributes = True
 
     @field_validator("tags", mode="before")
     @classmethod
@@ -86,19 +80,16 @@ class DocumentOut(BaseModel):
 class DocumentDetailOut(DocumentOut):
     content: str
 
-    class Config:
-        from_attributes = True
-
 
 class DocumentUpdateTags(BaseModel):
-    tags: list[str]
+    tags: list[str] = Field(..., max_length=20)
 
 
 # --- RAG Q&A Schemas ---
 
 
 class QuestionInput(BaseModel):
-    question: str
+    question: str = Field(..., min_length=1, max_length=4000)
 
 
 class SourceDetail(BaseModel):
@@ -106,6 +97,8 @@ class SourceDetail(BaseModel):
     document_title: str
     chunk_index: int
     similarity_score: float
+    page_number: int | None = None
+    excerpt: str | None = None
 
 
 class AnswerOutput(BaseModel):
@@ -118,16 +111,23 @@ class AnswerOutput(BaseModel):
 
 class AgentKeyCreate(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
+    scopes: list[str] = ["documents:read", "chat"]
 
 
 class AgentKeyOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
     id: int
     name: str
     is_active: bool
     created_at: datetime
+    scopes: list[str]
 
-    class Config:
-        from_attributes = True
+    @field_validator("scopes", mode="before")
+    @classmethod
+    def parse_scopes(cls, value: Any) -> list[str]:
+        if isinstance(value, str):
+            return [scope for scope in value.split(",") if scope]
+        return value or []
 
 
 class AgentKeyCreatedOut(AgentKeyOut):

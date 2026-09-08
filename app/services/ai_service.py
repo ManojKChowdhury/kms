@@ -8,7 +8,7 @@ from langchain_huggingface import HuggingFaceEmbeddings
 # LangChain Imports
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.core.config import settings
 from app.models.all_models import Document, DocumentChunk
@@ -37,6 +37,15 @@ class AIService:
                 logger.error(
                     f"Failed to initialize OpenAI Embeddings: {e}. Falling back to local."
                 )
+
+        # Local embeddings are 384-dimensional. Never silently write them into
+        # a database column configured for OpenAI's 1536-dimensional vectors.
+        if settings.EMBEDDING_DIMENSION != 384:
+            logger.warning(
+                "Configured embedding provider is unavailable; using dimension-safe mock embeddings"
+            )
+            self.embeddings = MockEmbeddings(dimension=settings.EMBEDDING_DIMENSION)
+            return
 
         # Local Embedding fallback
         try:
@@ -91,6 +100,24 @@ class AIService:
             # Return zero vector if it fails
             return [0.0] * settings.EMBEDDING_DIMENSION
 
+    def log_usage(self, response: Any, operation: str) -> None:
+        metadata = getattr(response, "response_metadata", {}) or {}
+        usage = metadata.get("token_usage") or metadata.get("usage") or {}
+        input_tokens = usage.get("prompt_tokens", usage.get("input_tokens", 0))
+        output_tokens = usage.get("completion_tokens", usage.get("output_tokens", 0))
+        cost = (
+            input_tokens * settings.LLM_INPUT_COST_PER_MILLION
+            + output_tokens * settings.LLM_OUTPUT_COST_PER_MILLION
+        ) / 1_000_000
+        logger.info(
+            "llm_usage operation=%s provider=%s input_tokens=%s output_tokens=%s estimated_cost=%.6f",
+            operation,
+            self.llm_provider,
+            input_tokens,
+            output_tokens,
+            cost,
+        )
+
     def split_text(
         self, text: str, chunk_size: int = 800, chunk_overlap: int = 150
     ) -> list[str]:
@@ -116,6 +143,12 @@ class AIService:
 
         return chunks
 
+    def split_document(self, text: str) -> list[tuple[str, int]]:
+        chunks = []
+        for page_number, page in enumerate(text.split("\f"), start=1):
+            chunks.extend((chunk, page_number) for chunk in self.split_text(page))
+        return chunks
+
     def process_and_index_document(self, db: Session, doc_id: int):
         """Processes document: generates summary, extracts tags, splits, embeds, and stores chunks."""
         doc = db.query(Document).filter(Document.id == doc_id).first()
@@ -135,19 +168,20 @@ class AIService:
             doc.tags = ",".join(tags)
 
             # 3. Text Chunking
-            chunks = self.split_text(doc.content)
+            chunks = self.split_document(doc.content)
 
             # 4. Clear old chunks if any exist (in case of re-indexing)
             db.query(DocumentChunk).filter(DocumentChunk.document_id == doc.id).delete()
 
             # 5. Embedding generation and storage
-            for idx, chunk_text in enumerate(chunks):
+            for idx, (chunk_text, page_number) in enumerate(chunks):
                 vector = self.get_embedding(chunk_text)
                 db_chunk = DocumentChunk(
                     document_id=doc.id,
                     content=chunk_text,
                     embedding=vector,
                     chunk_index=idx,
+                    page_number=page_number,
                 )
                 db.add(db_chunk)
 
@@ -160,6 +194,7 @@ class AIService:
             doc.status = "failed"
             db.commit()
             logger.error(f"Failed to process document ID {doc_id}: {e}", exc_info=True)
+            raise
 
     def summarize_text(self, text: str) -> str:
         """Invokes LLM to generate summary of document text."""
@@ -171,6 +206,7 @@ class AIService:
         )
         try:
             response = self.llm.invoke(prompt)
+            self.log_usage(response, "summarize")
             if hasattr(response, "content"):
                 return response.content.strip()
             return str(response).strip()
@@ -189,6 +225,7 @@ class AIService:
         )
         try:
             response = self.llm.invoke(prompt)
+            self.log_usage(response, "extract_tags")
             content = (
                 response.content if hasattr(response, "content") else str(response)
             )
@@ -204,13 +241,15 @@ class AIService:
         """Performs pgvector cosine distance search against user's documents."""
         query_vector = self.get_embedding(query)
 
-        # Use pgvector's cosine distance operator
+        # Use pgvector's cosine distance operator. Eager-load the parent document to
+        # avoid an N+1 query when callers read chunk.document.
         stmt = (
             select(
                 DocumentChunk,
                 DocumentChunk.embedding.cosine_distance(query_vector).label("distance"),
             )
             .join(Document)
+            .options(joinedload(DocumentChunk.document))
             .where(Document.owner_id == user_id, Document.status == "completed")
             .order_by("distance")
             .limit(limit)
@@ -221,26 +260,59 @@ class AIService:
         return [(row[0], float(row[1])) for row in results]
 
     def answer_question(
-        self, db: Session, question: str, user_id: int, document_id: int = None
+        self, db: Session, question: str, user_id: int, document_id: int | None = None
     ) -> dict[str, Any]:
         """Uses RAG to answer questions based on matching context chunks."""
         # 1. Similarity search
         query_vector = self.get_embedding(question)
 
-        # Build query
-        stmt = select(
-            DocumentChunk,
-            DocumentChunk.embedding.cosine_distance(query_vector).label("distance"),
-        ).join(Document)
+        # Build query. Eager-load the parent document so building the context and
+        # source list below does not trigger a lazy load per chunk (N+1).
+        stmt = (
+            select(
+                DocumentChunk,
+                DocumentChunk.embedding.cosine_distance(query_vector).label("distance"),
+            )
+            .join(Document)
+            .options(joinedload(DocumentChunk.document))
+        )
         if document_id:
             stmt = stmt.where(Document.id == document_id)
         stmt = (
             stmt.where(Document.owner_id == user_id, Document.status == "completed")
             .order_by("distance")
-            .limit(4)
+            .limit(12)
         )
 
-        chunks = db.execute(stmt).all()
+        vector_chunks = db.execute(stmt).all()
+
+        # Hybrid retrieval: blend vector results with chunks containing question terms.
+        terms = [term for term in question.lower().split() if len(term) >= 4][:6]
+        keyword_chunks = []
+        if terms:
+            keyword_stmt = (
+                select(DocumentChunk)
+                .join(Document)
+                .options(joinedload(DocumentChunk.document))
+                .where(
+                    Document.owner_id == user_id,
+                    Document.status == "completed",
+                    *[DocumentChunk.content.ilike(f"%{term}%") for term in terms[:2]],
+                )
+            )
+            if document_id:
+                keyword_stmt = keyword_stmt.where(Document.id == document_id)
+            keyword_chunks = db.execute(keyword_stmt.limit(4)).scalars().all()
+
+        ranked = {}
+        for chunk, distance in vector_chunks:
+            similarity = 1 - float(distance)
+            if similarity >= settings.MIN_RELEVANCE_SCORE:
+                ranked[chunk.id] = (chunk, similarity)
+        for chunk in keyword_chunks:
+            previous = ranked.get(chunk.id)
+            ranked[chunk.id] = (chunk, max(previous[1] if previous else 0, 0.55))
+        chunks = sorted(ranked.values(), key=lambda item: item[1], reverse=True)[:4]
 
         if not chunks:
             return {
@@ -251,9 +323,7 @@ class AIService:
         # 2. Build context
         context_parts = []
         sources = []
-        for idx, row in enumerate(chunks):
-            chunk = row[0]
-            dist = float(row[1])
+        for idx, (chunk, similarity) in enumerate(chunks):
             # cosine distance = 1 - cosine similarity. Distance < 0.8 is generally relevant
             context_parts.append(
                 f"[Source {idx + 1} (Doc: {chunk.document.title})]:\n{chunk.content}"
@@ -263,7 +333,9 @@ class AIService:
                     "document_id": chunk.document_id,
                     "document_title": chunk.document.title,
                     "chunk_index": chunk.chunk_index,
-                    "similarity_score": round(1 - dist, 4),
+                    "similarity_score": round(similarity, 4),
+                    "page_number": chunk.page_number,
+                    "excerpt": chunk.content[:240],
                 }
             )
 
@@ -281,6 +353,7 @@ class AIService:
 
         try:
             response = self.llm.invoke(prompt)
+            self.log_usage(response, "answer_question")
             answer = response.content if hasattr(response, "content") else str(response)
             return {"answer": answer.strip(), "sources": sources}
         except Exception as e:
